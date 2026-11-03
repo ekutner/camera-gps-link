@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.google.android.gms.location.*
@@ -78,6 +79,8 @@ class CameraSyncService : Service() {
     // --- Constants ---
     companion object {
         private const val TAG = "CameraSyncService"
+        private const val FOREGROUND_NOTIFICATION_POST_DELAY = 15000L
+        private const val FOREGROUND_NOTIFICATION_CHECK_INTERVAL = 15 * 60 * 1000L
         // All other constants have been moved to Constants.kt
     }
 
@@ -134,6 +137,7 @@ class CameraSyncService : Service() {
     val showBondingErrorDialog: StateFlow<String?> = _showBondingErrorDialog
 
     private var isForegroundServiceStarted = false
+    private var foregroundServiceStartTime = 0L
     private var isFetchingLocation = false
 
     inner class LocalBinder : Binder() {
@@ -147,8 +151,11 @@ class CameraSyncService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
                 val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+                    forgetAutoScans(state)
+                }
                 if (state == BluetoothAdapter.STATE_ON) {
-                    log("Bluetooth turned on, initializing BLE scanner...")
+                    diag("Bluetooth turned on, initializing BLE scanner...")
                     bluetoothAdapter.bluetoothLeScanner?.let {
                         bleScanner = it
                         log("BLE scanner initialized. Restarting scans for saved cameras...")
@@ -160,6 +167,25 @@ class CameraSyncService : Service() {
                     }
                 }
             }
+        }
+    }
+
+    // --- Broadcast Receiver for the user dismissing the foreground service notification ---
+    private val foregroundNotificationDismissedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            diag("Foreground notification dismissed by the user, posting it again.")
+            if (isForegroundServiceStarted) {
+                notificationHelper.notify(Constants.NOTIFICATION_ID_FOREGROUND_SERVICE, notificationHelper.createSearchingNotification())
+            }
+        }
+    }
+
+    // Also catches the notification being removed by something other than the user, which doesn't
+    // trigger the delete intent. Doesn't hold a wake lock, so it only runs when the phone is awake anyway.
+    private val foregroundNotificationCheck = object : Runnable {
+        override fun run() {
+            restoreForegroundNotification()
+            handler.postDelayed(this, FOREGROUND_NOTIFICATION_CHECK_INTERVAL)
         }
     }
 
@@ -225,6 +251,13 @@ class CameraSyncService : Service() {
         // Register the Bluetooth State Receiver (to recover if BT was off at startup)
         val btStateFilter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
         registerReceiver(bluetoothStateReceiver, btStateFilter)
+
+        ContextCompat.registerReceiver(
+            this,
+            foregroundNotificationDismissedReceiver,
+            IntentFilter(Constants.ACTION_FOREGROUND_NOTIFICATION_DISMISSED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
 
         initializeBluetoothAndLocation()
         loadSavedCameras()
@@ -295,6 +328,11 @@ class CameraSyncService : Service() {
         } catch (e: IllegalArgumentException) {
             // Receiver not registered or already unregistered
         }
+        try {
+            unregisterReceiver(foregroundNotificationDismissedReceiver)
+        } catch (e: IllegalArgumentException) {
+            // Receiver not registered or already unregistered
+        }
 
         stopAutoScan()
         cameraConnections.values.forEach { connection ->
@@ -337,17 +375,34 @@ class CameraSyncService : Service() {
                 return false
             }
             isForegroundServiceStarted = true
+            foregroundServiceStartTime = SystemClock.elapsedRealtime()
+            handler.postDelayed(foregroundNotificationCheck, FOREGROUND_NOTIFICATION_CHECK_INTERVAL)
+            updateProcessStateSummary()
             diag("Foreground service started.")
         }
         else {
             log("Foreground service already started.")
+            restoreForegroundNotification()
         }
         return true
+    }
+
+    /**
+     * Android lets the user dismiss the notification of a foreground service while the service keeps
+     * running, and startForeground() is only called once, so nothing else would ever bring it back.
+     */
+    private fun restoreForegroundNotification() {
+        // Android can defer showing the notification by about 10 seconds after calling startForeground()
+        val isJustStarted = SystemClock.elapsedRealtime() - foregroundServiceStartTime < FOREGROUND_NOTIFICATION_POST_DELAY
+        if (isForegroundServiceStarted && !isJustStarted && notificationHelper.postForegroundNotificationIfMissing()) {
+            diag("Foreground notification was missing without being dismissed by the user, posted it again.")
+        }
     }
 
     private fun stopService() {
         if (isForegroundServiceStarted) {
             diag("Stopping foreground service...")
+            handler.removeCallbacks(foregroundNotificationCheck)
             stopBackgroundLocationFetching()
             stopForeground(STOP_FOREGROUND_REMOVE)
             isForegroundServiceStarted = false
@@ -420,6 +475,8 @@ class CameraSyncService : Service() {
 
             override fun onScanFailed(errorCode: Int) {
                 log("Auto-scan failed for ${getDeviceDisplayString(deviceAddress)}: $errorCode. Retrying...")
+                // The scan is not running, keeping it here would make startAutoScan() skip the retry
+                autoScanCallbacks.remove(deviceAddress)
                 handler.postDelayed({ startAutoScan(deviceAddress) }, 3000)
             }
         }
@@ -500,10 +557,10 @@ class CameraSyncService : Service() {
             autoScanCallbacks[deviceAddress]?.let { callback ->
                 try {
                     bleScanner.stopScan(callback)
-                    autoScanCallbacks.remove(deviceAddress)
                 } catch (e: Exception) {
                     log("Error stopping auto scan for ${getDeviceDisplayString(deviceAddress)}: ${e.message}")
                 }
+                autoScanCallbacks.remove(deviceAddress)
             }
             cancelQuickConnectTimer(deviceAddress)
 
@@ -527,6 +584,25 @@ class CameraSyncService : Service() {
                 connection.isConnecting = false
             }
         }
+    }
+
+    /**
+     * Scans don't survive Bluetooth being turned off. Forget them so that startAutoScan() starts new
+     * ones when it's back on, instead of assuming they're still running and never finding the camera.
+     * GATT connections are left alone since onConnectionStateChange() handles those.
+     */
+    @SuppressLint("MissingPermission")
+    private fun forgetAutoScans(bluetoothState: Int) {
+        diag("Bluetooth turning off (state=$bluetoothState), forgetting ${autoScanCallbacks.size} auto-scan(s).")
+        autoScanCallbacks.forEach { (deviceAddress, callback) ->
+            cancelQuickConnectTimer(deviceAddress)
+            try {
+                bleScanner.stopScan(callback)
+            } catch (e: Exception) {
+                log("Error stopping auto scan for ${getDeviceDisplayString(deviceAddress)}: ${e.message}")
+            }
+        }
+        autoScanCallbacks.clear()
     }
 
     fun resetAutoScan(deviceAddress: String) {
@@ -1381,10 +1457,16 @@ class CameraSyncService : Service() {
             )
         }
         _connectedCameras.value = newList
-        DiagnosticsLog.setProcessStateSummary(this, "fgs=$isForegroundServiceStarted cams=${newList.size} connected=${newList.count { it.isConnected }}")
+        updateProcessStateSummary()
+        restoreForegroundNotification()
         log("Updated connections list: ${cameraConnections.size} cameras, connected: ${newList.count { it.isConnected }}, details: ${newList.map { "${it.device.address}: connected=${it.isConnected}, connecting=${it.isConnecting}" }}")
     }
 
+
+    private fun updateProcessStateSummary() {
+        val cameras = cameraConnections.values.toList()
+        DiagnosticsLog.setProcessStateSummary(this, "fgs=$isForegroundServiceStarted cams=${cameras.size} connected=${cameras.count { it.isConnected }}")
+    }
 
     private fun hasRequiredPermissions(): Boolean {
         val requiredPermissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

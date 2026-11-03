@@ -119,7 +119,15 @@ class NotificationHelper(private val context: Context) {
                 PendingIntent.getActivity(context, 0, notificationIntent, PendingIntent.FLAG_IMMUTABLE)
             }
 
+        val dismissedPendingIntent = PendingIntent.getBroadcast(
+            context,
+            0,
+            Intent(Constants.ACTION_FOREGROUND_NOTIFICATION_DISMISSED).setPackage(context.packageName),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+
         return NotificationCompat.Builder(context, Constants.NOTIFICATION_CHANNEL_LOW)
+            .setDeleteIntent(dismissedPendingIntent)
             .setContentTitle(context.getString(R.string.notification_searching_title)) // Use string resource
             .setContentText(context.getString(R.string.notification_searching_message)) // Use string resource
             .setStyle(NotificationCompat.BigTextStyle()
@@ -130,6 +138,15 @@ class NotificationHelper(private val context: Context) {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .build()
+    }
+
+    /** Returns true if the foreground service notification was missing and had to be posted again. */
+    fun postForegroundNotificationIfMissing(): Boolean {
+        if (notificationManager.activeNotifications.any { it.id == Constants.NOTIFICATION_ID_FOREGROUND_SERVICE }) {
+            return false
+        }
+        notify(Constants.NOTIFICATION_ID_FOREGROUND_SERVICE, createSearchingNotification())
+        return true
     }
 
     fun createCameraNotification(connection: CameraConnection, isRemoteControlEnabled: Boolean): Notification {

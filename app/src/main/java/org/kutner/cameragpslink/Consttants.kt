@@ -18,6 +18,7 @@ object Constants {
     const val NOTIFICATION_ID_SHUTTER_ERROR_OFFSET = 11
 
     const val ACTION_TRIGGER_SHUTTER = "org.kutner.cameragpslink.ACTION_TRIGGER_SHUTTER"
+    const val ACTION_FOREGROUND_NOTIFICATION_DISMISSED = "org.kutner.cameragpslink.ACTION_FOREGROUND_NOTIFICATION_DISMISSED"
 
     // Bluetooth Related Constants
     const val EXTRA_DEVICE_ADDRESS = "device_address"
