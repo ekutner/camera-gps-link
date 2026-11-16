@@ -153,6 +153,7 @@ class CameraSyncService : Service() {
                 val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
                 if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
                     forgetAutoScans(state)
+                    disconnectAllCameras(state)
                 }
                 if (state == BluetoothAdapter.STATE_ON) {
                     diag("Bluetooth turned on, initializing BLE scanner...")
@@ -589,7 +590,6 @@ class CameraSyncService : Service() {
     /**
      * Scans don't survive Bluetooth being turned off. Forget them so that startAutoScan() starts new
      * ones when it's back on, instead of assuming they're still running and never finding the camera.
-     * GATT connections are left alone since onConnectionStateChange() handles those.
      */
     @SuppressLint("MissingPermission")
     private fun forgetAutoScans(bluetoothState: Int) {
@@ -603,6 +603,22 @@ class CameraSyncService : Service() {
             }
         }
         autoScanCallbacks.clear()
+    }
+
+    /**
+     * Close GATT connections when Bluetooth turns off instead of waiting for onConnectionStateChange(),
+     * which may not arrive, so the location updates stop writing to a dead connection. The auto-scans
+     * are restarted when Bluetooth turns back on.
+     */
+    private fun disconnectAllCameras(bluetoothState: Int) {
+        val connections = cameraConnections.filterValues { it.gatt != null }
+        if (connections.isEmpty()) return
+        diag("Bluetooth turning off (state=$bluetoothState), closing ${connections.size} camera connection(s).")
+        connections.forEach { (deviceAddress, connection) ->
+            cleanUpDisconnectedCamera(connection, deviceAddress)
+        }
+        updateConnectionsList()
+        notificationHelper.updateNotifications(cameraConnections.values, isRemoteControlEnabled.value, isForegroundServiceStarted) { log(it) }
     }
 
     fun resetAutoScan(deviceAddress: String) {
@@ -651,6 +667,48 @@ class CameraSyncService : Service() {
 //        notificationHelper.updateNotifications(cameraConnections.values, isRemoteControlEnabled.value, isForegroundServiceStarted) { log(it) }
     }
 
+    /**
+     * Tears down a camera connection that is gone and restarts the auto-scan so it reconnects when the
+     * camera is available again. Callers update the connections list and notifications afterwards.
+     */
+    @SuppressLint("MissingPermission")
+    private fun cleanUpDisconnectedCamera(connection: CameraConnection, deviceAddress: String) {
+        connection.isConnected = false
+        connection.isConnecting = false
+        connection.gatt?.close()
+        connection.gatt = null
+
+        // Record disconnect timestamp for quick connect
+        val timestamp = System.currentTimeMillis()
+        connection.disconnectTimestamp = timestamp
+        AppSettingsManager.updateDisconnectTimestamp(this, deviceAddress, timestamp)
+
+        stopLocationUpdates(connection)
+        stopBackgroundLocationFetching()
+
+        notificationHelper.clearShutterErrorNotification(deviceAddress)
+
+        // Restart auto-scan for this device
+        startAutoScan(deviceAddress)
+    }
+
+    /**
+     * A GATT write threw, which means the connection is unusable. Typically the Bluetooth process died
+     * (DeadObjectException), and then onConnectionStateChange() may never report the disconnect, so
+     * clean up here. Posted to the handler so it never runs in the middle of the caller's work.
+     */
+    private fun handleConnectionLost(deviceAddress: String, gatt: BluetoothGatt) {
+        handler.post {
+            val connection = cameraConnections[deviceAddress] ?: return@post
+            // Already cleaned up, or a new connection has replaced the failed one
+            if (connection.gatt !== gatt) return@post
+            diag("Connection to ${getDeviceDisplayString(deviceAddress)} lost after a failed write, cleaning up.")
+            cleanUpDisconnectedCamera(connection, deviceAddress)
+            updateConnectionsList()
+            notificationHelper.updateNotifications(cameraConnections.values, isRemoteControlEnabled.value, isForegroundServiceStarted) { log(it) }
+        }
+    }
+
     private fun createGattCallback(deviceAddress: String): BluetoothGattCallback {
         return object : BluetoothGattCallback() {
             @SuppressLint("MissingPermission")
@@ -690,24 +748,7 @@ class CameraSyncService : Service() {
                     }
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     log("Disconnected from ${getDeviceDisplayString(gatt.device)}.")
-                    connection.isConnected = false
-                    connection.isConnecting = false
-                    connection.gatt?.close()
-                    connection.gatt = null
-
-                    // Record disconnect timestamp for quick connect
-                    val timestamp = System.currentTimeMillis()
-                    connection.disconnectTimestamp = timestamp
-                    AppSettingsManager.updateDisconnectTimestamp(this@CameraSyncService, deviceAddress, timestamp)
-
-                    stopLocationUpdates(connection)
-                    stopBackgroundLocationFetching()
-
-                    notificationHelper.clearShutterErrorNotification(deviceAddress)
-//                    notificationHelper.updateNotifications(cameraConnections.values, isRemoteControlEnabled.value, isForegroundServiceStarted,) { log(it) }
-
-                    // Restart auto-scan for this device
-                    startAutoScan(deviceAddress)
+                    cleanUpDisconnectedCamera(connection, deviceAddress)
                 }
 
                 updateConnectionsList()
@@ -1129,7 +1170,7 @@ class CameraSyncService : Service() {
             log("Lock Location Endpoint characteristic (dd30) not found for ${getDeviceDisplayString(deviceAddress)}!")
             return
         }
-        writeCharacteristic(gatt, lockChar, byteArrayOf(0x01), BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+        writeCharacteristic(deviceAddress, gatt, lockChar, byteArrayOf(0x01), BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
     }
 
     @SuppressLint("MissingPermission")
@@ -1139,7 +1180,7 @@ class CameraSyncService : Service() {
             log("Enable Location Updates characteristic (dd31) not found for ${getDeviceDisplayString(deviceAddress)}!")
             return
         }
-        writeCharacteristic(gatt, enableChar, byteArrayOf(0x01), BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+        writeCharacteristic(deviceAddress, gatt, enableChar, byteArrayOf(0x01), BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
     }
 
     @SuppressLint("MissingPermission")
@@ -1177,7 +1218,7 @@ class CameraSyncService : Service() {
             .put(tzOffsetMinutes.toByte())
             .array()
 
-        writeCharacteristic(gatt, timeChar, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+        writeCharacteristic(deviceAddress, gatt, timeChar, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
     }
 
     fun getRawUtcOffset(): Pair<Int, Int> {
@@ -1271,8 +1312,9 @@ class CameraSyncService : Service() {
 
         val payload = buffer.array()
 
-        writeCharacteristic(gatt, locationChar, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
-        log("Location data sent to ${getDeviceDisplayString(deviceAddress)}")
+        if (writeCharacteristic(deviceAddress, gatt, locationChar, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)) {
+            log("Location data sent to ${getDeviceDisplayString(deviceAddress)}")
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -1310,20 +1352,36 @@ class CameraSyncService : Service() {
         }
 
         log("Sending remote command ${command.name} to ${getDeviceDisplayString(connection)}: ${command.bytes.joinToString(" ") { "0x%02x".format(it) }}")
-        writeCharacteristic(gatt, remoteControlChar, command.bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+        writeCharacteristic(deviceAddress, gatt, remoteControlChar, command.bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
     }
 
     @SuppressLint("MissingPermission")
-    private fun writeCharacteristic(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, payload: ByteArray, writeType: Int) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            gatt.writeCharacteristic(characteristic, payload, writeType)
-        } else {
-            @Suppress("DEPRECATION")
-            characteristic.value = payload
-            @Suppress("DEPRECATION")
-            characteristic.writeType = writeType
-            @Suppress("DEPRECATION")
-            gatt.writeCharacteristic(characteristic)
+    /** Returns false if the write could not be started. */
+    private fun writeCharacteristic(deviceAddress: String, gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, payload: ByteArray, writeType: Int): Boolean {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val status = gatt.writeCharacteristic(characteristic, payload, writeType)
+                if (status != BluetoothStatusCodes.SUCCESS) {
+                    log("Write to ${characteristic.uuid} for ${getDeviceDisplayString(deviceAddress)} failed with status $status")
+                    return false
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                characteristic.value = payload
+                @Suppress("DEPRECATION")
+                characteristic.writeType = writeType
+                @Suppress("DEPRECATION")
+                if (!gatt.writeCharacteristic(characteristic)) {
+                    log("Write to ${characteristic.uuid} for ${getDeviceDisplayString(deviceAddress)} failed")
+                    return false
+                }
+            }
+            return true
+        } catch (e: Exception) {
+            // On Android 13+ a dead Bluetooth process surfaces here as RuntimeException(DeadObjectException)
+            diag("Write to ${characteristic.uuid} for ${getDeviceDisplayString(deviceAddress)} threw: $e")
+            handleConnectionLost(deviceAddress, gatt)
+            return false
         }
     }
 
