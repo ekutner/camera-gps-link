@@ -25,6 +25,17 @@ class BootReceiver : BroadcastReceiver() {
 //                PackageManager.DONT_KILL_APP
 //            )
         }
+        else if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            val savedCameras = AppSettingsManager.getSavedCameras(context)
+            DiagnosticsLog.append(context, "App updated (saved cameras: ${savedCameras.size}).")
+
+            if (savedCameras.isNotEmpty()) {
+                // The update stopped the service and it can't be restarted from here, since
+                // location is only granted while the app is in use. Same as after a reboot.
+                val localizedContext = LanguageManager.wrapContext(context)
+                NotificationHelper(localizedContext).showBootNotification(R.string.notification_updated_message)
+            }
+        }
     }
 
 
