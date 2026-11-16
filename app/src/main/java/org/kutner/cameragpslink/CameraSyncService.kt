@@ -44,7 +44,9 @@ data class CameraConnection(
     var isRcProbeErrorReceived: Boolean = false,
     var retries: Long = 0,
     var isRemoteControlEnabled: Boolean = false,
-    var bondAttempts: Int = 0
+    var bondAttempts: Int = 0,
+    // Time is synced right after the first location write completes, so that write isn't delayed
+    var isTimeSyncPending: Boolean = false
 ) {
     // Override equals and hashCode to ensure updates are detected
     override fun equals(other: Any?): Boolean {
@@ -675,6 +677,7 @@ class CameraSyncService : Service() {
     private fun cleanUpDisconnectedCamera(connection: CameraConnection, deviceAddress: String) {
         connection.isConnected = false
         connection.isConnecting = false
+        connection.isTimeSyncPending = false
         connection.gatt?.close()
         connection.gatt = null
 
@@ -844,22 +847,35 @@ class CameraSyncService : Service() {
                             enableLocationUpdates(gatt, deviceAddress)
                         }
                         Constants.ENABLE_LOCATION_UPDATES_UUID -> {
-                            log("Location updates enabled for ${getDeviceDisplayString(gatt.device)} -> Syncing time...")
+                            log("Location updates enabled for ${getDeviceDisplayString(gatt.device)} -> Sending location...")
                             // The first location update is sometimes ignored by the camera so we
                             // start the update schedule at a 500ms delay, which will send another update
-                            sendLocationData(deviceAddress)
+                            // Only one GATT write can be in flight, so the time is synced once this first
+                            // location write completes. Without a location to send, sync it right away.
+                            if (sendLocationData(deviceAddress)) {
+                                connection.isTimeSyncPending = true
+                            } else {
+                                connection.isTimeSyncPending = !synchronizeTime(gatt, deviceAddress)
+                            }
                             handler.postDelayed({ startLocationUpdates(deviceAddress) }, 500)
-                            synchronizeTime(gatt, deviceAddress)
                         }
-//                        Constants.TIME_CHARACTERISTIC_UUID -> {
-//                            log("Time synced for ${getDeviceDisplayString(deviceAddress)}. Starting location data stream.")
-//                            startLocationUpdates(deviceAddress)
-//                        }
+                        Constants.LOCATION_CHARACTERISTIC_UUID -> {
+                            if (connection.isTimeSyncPending) {
+                                connection.isTimeSyncPending = !synchronizeTime(gatt, deviceAddress)
+                            }
+                        }
+                        Constants.TIME_CHARACTERISTIC_UUID -> {
+                            log("Time synced for ${getDeviceDisplayString(gatt.device)}.")
+                        }
                     }
                 } else {
                     log("Write failed for ${characteristic.uuid} on ${getDeviceDisplayString(gatt.device)} with status $status")
 
                     when (characteristic.uuid) {
+                        Constants.TIME_CHARACTERISTIC_UUID -> {
+                            // Retry after the next successful location write
+                            connection.isTimeSyncPending = true
+                        }
                         Constants.ENABLE_LOCATION_UPDATES_UUID -> {
                             if (connection.retries < Constants.MAX_BT_RETRIES) {
                                 connection.retries++
@@ -1184,11 +1200,12 @@ class CameraSyncService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun synchronizeTime(gatt: BluetoothGatt, deviceAddress: String) {
+    /** Returns false if the write could not be started and should be retried. */
+    private fun synchronizeTime(gatt: BluetoothGatt, deviceAddress: String): Boolean {
         val timeChar = gatt.getService(Constants.TIME_SERVICE_UUID)?.getCharacteristic(Constants.TIME_CHARACTERISTIC_UUID)
         if (timeChar == null) {
             log("Time characteristic not found for ${getDeviceDisplayString(gatt.device)} -> Skipping sync.")
-            return
+            return true
         }
         log("Syncing time for ${getDeviceDisplayString(gatt.device)} ...")
 
@@ -1218,7 +1235,7 @@ class CameraSyncService : Service() {
             .put(tzOffsetMinutes.toByte())
             .array()
 
-        writeCharacteristic(deviceAddress, gatt, timeChar, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+        return writeCharacteristic(deviceAddress, gatt, timeChar, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
     }
 
     fun getRawUtcOffset(): Pair<Int, Int> {
@@ -1262,26 +1279,27 @@ class CameraSyncService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun sendLocationData(deviceAddress: String) {
+    /** Returns true if a location write was started. */
+    private fun sendLocationData(deviceAddress: String): Boolean {
         val  location = lastKnownLocation
         if (location == null) {
             log("No pre-fetched location data to send to ${getDeviceDisplayString(deviceAddress)} skipping location update.")
-            return
+            return false
         }
 
         val connection = cameraConnections[deviceAddress] ?: let {
             log("Cannot send location data: Camera ${getDeviceDisplayString(deviceAddress)} not in connections list")
-            return
+            return false
         }
         val gatt = connection.gatt ?: let {
             log("Cannot send location data: Camera ${getDeviceDisplayString(deviceAddress)} GATT not connected")
-            return
+            return false
         }
 
         val locationChar = gatt.getService(Constants.PICT_SERVICE_UUID)?.getCharacteristic(Constants.LOCATION_CHARACTERISTIC_UUID)
         if (locationChar == null) {
             log("Location characteristic not found for ${getDeviceDisplayString(deviceAddress)}.")
-            return
+            return false
         }
 
         val buffer = ByteBuffer.allocate(95).order(ByteOrder.BIG_ENDIAN)
@@ -1312,9 +1330,11 @@ class CameraSyncService : Service() {
 
         val payload = buffer.array()
 
-        if (writeCharacteristic(deviceAddress, gatt, locationChar, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)) {
-            log("Location data sent to ${getDeviceDisplayString(deviceAddress)}")
+        if (!writeCharacteristic(deviceAddress, gatt, locationChar, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)) {
+            return false
         }
+        log("Location data sent to ${getDeviceDisplayString(deviceAddress)}")
+        return true
     }
 
     @SuppressLint("MissingPermission")
