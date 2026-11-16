@@ -34,7 +34,7 @@ Camera GPS Link — an Android app that connects to Sony cameras via Bluetooth L
 - **compileSdk / targetSdk:** 36, **minSdk:** 26
 - **Kotlin Compose plugin** enabled; UI is entirely Jetpack Compose with Material 3
 - **Java/Kotlin target:** JVM 11
-- **Proguard:** disabled for release builds
+- **R8 (minify + obfuscation + resource shrinking):** enabled for release builds; rules in `app/proguard-rules.pro`. `CameraSettings` is Gson-serialized into SharedPreferences, so its fields carry `@SerializedName` with the original names (plus a `-keep` rule). Any new persisted field must be annotated too, or settings break in release builds only. Keep `app/build/outputs/mapping/release/mapping.txt` per release to retrace `DiagnosticsLog` stack traces.
 - **Signing:** Release keystore configured via `keystore.properties` (local) or environment variables `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD` (CI)
 - **CI:** GitHub Actions (`.github/workflows/android-build.yml`) — builds debug + release APKs on push/PR, uses JDK 17
 

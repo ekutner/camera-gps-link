@@ -3,17 +3,20 @@ package org.kutner.cameragpslink
 import android.content.Context
 import android.content.SharedPreferences
 import com.google.gson.Gson
+import com.google.gson.annotations.SerializedName
 import com.google.gson.reflect.TypeToken
 
+// Persisted as JSON in SharedPreferences. The @SerializedName values are the on-device storage
+// keys: never change them, and annotate every new field, or R8 obfuscation will break settings.
 data class CameraSettings(
-    val deviceAddress: String,
-    val protocolVersion: Int = Constants.PROTOCOL_VERSION_CREATORS_APP,
-    val connectionMode: Int = 1,
-    val quickConnectEnabled: Boolean = false,
-    val quickConnectDurationMinutes: Int = 5,
-    val lastDisconnectTimestamp: Long? = null,
-    val enableHalfShutterPress: Boolean = false,
-    val customName: String? = null
+    @SerializedName("deviceAddress") val deviceAddress: String,
+    @SerializedName("protocolVersion") val protocolVersion: Int = Constants.PROTOCOL_VERSION_CREATORS_APP,
+    @SerializedName("connectionMode") val connectionMode: Int = 1,
+    @SerializedName("quickConnectEnabled") val quickConnectEnabled: Boolean = false,
+    @SerializedName("quickConnectDurationMinutes") val quickConnectDurationMinutes: Int = 5,
+    @SerializedName("lastDisconnectTimestamp") val lastDisconnectTimestamp: Long? = null,
+    @SerializedName("enableHalfShutterPress") val enableHalfShutterPress: Boolean = false,
+    @SerializedName("customName") val customName: String? = null
 )
 
 object AppSettingsManager {
