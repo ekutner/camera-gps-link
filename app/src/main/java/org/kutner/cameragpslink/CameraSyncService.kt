@@ -1218,10 +1218,10 @@ class CameraSyncService : Service() {
             0.toShort()
         }
 
-        var (tzOffsetHours, tzOffsetMinutes) = getRawUtcOffset()
-        if (tzOffsetHours < 0 ) {
-            tzOffsetHours = 24 + tzOffsetHours
-        }
+        // The TZ hours byte is signed (two's complement, e.g. UTC-6 = 0xFA). Sending 24 + hours for
+        // zones behind UTC (UTC-6 = 18) makes the camera read the zone as UTC+18, and its clock ends up
+        // exactly one day behind (issue #4).
+        val (tzOffsetHours, tzOffsetMinutes) = getRawUtcOffset()
         val payload = ByteBuffer.allocate(13).order(ByteOrder.BIG_ENDIAN)
             .put(byteArrayOf(0x0c, 0x00, 0x00.toByte()))
             .putShort(cal.get(Calendar.YEAR).toShort())

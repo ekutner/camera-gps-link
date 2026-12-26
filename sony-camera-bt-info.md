@@ -60,15 +60,22 @@ Data array length is 13 bytes and all values are big endian
 | Offset | Description      | Remark                                                      |
 |--------|------------------|-------------------------------------------------------------|
 | [0:2]  | Fixed value      | 0x0c0000                                                    |
-| [3:4]  | UTC Year         |                                                             |
-| [5]    | UTC Month        | January = 1                                                 |
-| [6]    | UTC Day of month |                                                             |
-| [7]    | UTC Hour         | 24H base                                                    |
-| [8]    | UTC Minutes      |                                                             |
-| [9]    | UTC Seconds      |                                                             |
-| [10]   | DST              | Off=0x00 On=0x01                                            |
-| [11]   | TZ Hours         | Positive TZ hours offset (eg. PST=UTC-8 → 24-8 = 16 = 0x10) |
-| [12]   | TZ Minutes       | Timezone minutes offset from UTC                            |
+| [3:4]  | Local Year         | (✅)                                                            |
+| [5]    | Local Month        | January = 1 (✅)                                                |
+| [6]    | Local Day of month | (✅)                                                            |
+| [7]    | Local Hour         | 24H base (✅)                                                   |
+| [8]    | Local Minutes      | (✅)                                                            |
+| [9]    | Local Seconds      | (✅)                                                            |
+| [10]   | DST                | Off=0x00 On=0x01                                                |
+| [11]   | TZ Hours           | Signed (two's complement) hours offset from UTC, eg. UTC-6 = -6 = 0xFA (✅) |
+| [12]   | TZ Minutes         | Minutes part of the offset from UTC, eg. UTC+5:30 = 30 = 0x1E (?) |
+
+The date and time are the phone's local wall-clock time, not UTC, unlike the location data
+characteristic below, which carries UTC.
+
+For zones behind UTC, do not send 24 + hours (eg. 18 for UTC-6). The camera reads that as
+UTC+18 and its clock ends up exactly one day behind. It's not known how the minutes are
+encoded for zones that are behind UTC with a half hour, such as UTC-3:30.
 
 
 
