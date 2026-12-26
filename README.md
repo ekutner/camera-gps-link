@@ -13,6 +13,7 @@ It also provides a fully featured Bluetooth based remote control with all the fu
 of Sony's RMT-P1BT and RMT-VP2 remotes.
 
 ### **This app is not associated with or endorsed by Sony**
+### **If you find this app useful, please star it in github and write a review in Google Play Store.    
 
 ## Features
 * **GPS synchronization (Location Linking) that just works**
